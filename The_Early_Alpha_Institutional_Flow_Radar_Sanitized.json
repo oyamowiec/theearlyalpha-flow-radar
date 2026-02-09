@@ -1,0 +1,503 @@
+{
+  "name": "The Early Alpha — Institutional Flow Radar (Sanitized)",
+  "nodes": [
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "cronExpression",
+              "expression": "*/5 14-21 * * 1-5"
+            }
+          ]
+        }
+      },
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.1,
+      "position": [
+        -2544,
+        368
+      ],
+      "id": "007856b4-3b1e-4bb8-8ee4-9f6326ec4c29",
+      "name": "Schedule: US Session Sweep Scan (Every 5m)"
+    },
+    {
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "id": "e22afae1-f886-40a0-974d-bdf668c3f0ca",
+              "name": "UW_API_KEY",
+              "value": "Bearer YOUR_UNUSUAL_WHALES_API_KEY",
+              "type": "string"
+            },
+            {
+              "id": "26dc96b2-b117-4a61-85a7-c9dddd308519",
+              "name": "todayISO",
+              "value": "={{$now.toISODate()}}",
+              "type": "string"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [
+        -2320,
+        368
+      ],
+      "id": "37e7a45d-06db-4c1a-a4ae-0ed4f03d25c2",
+      "name": "Init Runtime Vars (API Key + Today)"
+    },
+    {
+      "parameters": {
+        "url": "https://api.unusualwhales.com/api/option-trades/flow-alerts",
+        "sendQuery": true,
+        "queryParameters": {
+          "parameters": [
+            {
+              "name": "is_sweep",
+              "value": "true"
+            },
+            {
+              "name": "limit",
+              "value": "200"
+            },
+            {
+              "name": "min_premium",
+              "value": "500000"
+            },
+            {
+              "name": "min_volume_oi_ratio",
+              "value": "3.0"
+            },
+            {
+              "name": "min_dte",
+              "value": "14"
+            },
+            {
+              "name": "max_dte",
+              "value": "60"
+            },
+            {
+              "name": "issue_types",
+              "value": "Common Stock"
+            },
+            {
+              "name": "min_ask_perc",
+              "value": "0.8"
+            }
+          ]
+        },
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "={{ $json.UW_API_KEY }}"
+            }
+          ]
+        },
+        "options": {
+          "queryParameterArrays": "brackets"
+        }
+      },
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.3,
+      "position": [
+        -2096,
+        368
+      ],
+      "id": "9ddbf4d9-4f64-4ef5-badf-118dafa4ecbd",
+      "name": "Pull UW Flow Alerts (Sweeps, High-Premium Filters)"
+    },
+    {
+      "parameters": {
+        "jsCode": "const items = $input.all();\nlet tickers = [];\n\nif (items.length > 0) {\n  if (items[0].json.data && Array.isArray(items[0].json.data)) {\n     tickers = items[0].json.data.map(i => i.ticker);\n  } else if (Array.isArray(items)) {\n     tickers = items.map(i => i.json.ticker).filter(t => t);\n  }\n}\ntickers = [...new Set(tickers)];\n\nreturn { \n  tickers: tickers,\n  tickersSql: tickers.length > 0 ? tickers.map(t => `'${t}'`).join(',') : \"''\"\n};"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -1872,
+        368
+      ],
+      "id": "62c53998-a852-4059-8af2-d63da26c2746",
+      "name": "Extract & Deduplicate Tickers (Build SQL IN List)"
+    },
+    {
+      "parameters": {
+        "jsCode": "const dbItems = $('Load Todays Signals From DB (By Ticker)').all(); \nconst uwItems = $('Pull UW Flow Alerts (Sweeps, High-Premium Filters)').all(); \n\nconst dbMap = {};\n\ndbItems.forEach(item => {\n    if (!item.json) return;\n    const t = item.json.ticker;\n    if (t) {\n        dbMap[t] = {\n            latest_hash: item.json.campaign_hash,\n            initial_prem: parseFloat(item.json.entry_premium || 0),\n            latest_prem: parseFloat(item.json.call_premium || 0) + parseFloat(item.json.put_premium || 0),\n            total_day_premium: parseFloat(item.json.total_day_premium || 0),\n            strategy_count: parseInt(item.json.strategy_count || 1),\n            tg_id: item.json.telegram_message_id\n        };\n    }\n});\n\nconst results = [];\nconst processedTickers = new Set();\n\nfor (const wrapper of uwItems) {\n    const alerts = wrapper.json.data || [wrapper.json]; \n\n    for (const data of alerts) {\n        if (!data.ticker) continue;\n        if (processedTickers.has(data.ticker)) continue;\n\n        const premium = parseFloat(data.total_premium || data.premium_numeric || 0);\n        const strike = parseFloat(data.strike || 0);\n        const underlying = parseFloat(data.underlying_price || 0);\n        \n        const generatedHash = `${data.ticker}_${strike}_${data.expiry}_${data.type}`.replace(/\\./g, '');\n        data.campaign_hash = generatedHash; \n\n        if (data.type === 'call' && underlying > 0 && strike < (underlying * 0.92)) {\n            continue; \n        }\n\n        const existing = dbMap[data.ticker];\n        data.premium_numeric = premium;\n        \n        let logicReason = \"High Conviction Alpha\";\n\n        if (!existing) {\n            data.internal_action = 'CREATE';\n            data.should_publish = true;\n            logicReason = 'New Institutional Positioning';\n            data.logic_reason = logicReason;\n            \n            processedTickers.add(data.ticker);\n            results.push({ json: data });\n            continue;\n        }\n\n        if (existing.latest_hash !== generatedHash) {\n            data.internal_action = 'UPDATE_STRATEGY';\n            data.should_publish = true;\n            data.parent_message_id = existing.tg_id;\n            data.strategy_count = existing.strategy_count + 1;\n            data.total_day_premium = existing.total_day_premium + premium;\n            logicReason = `Strategy Shift #${existing.strategy_count + 1}: New Contracts`;\n            data.logic_reason = logicReason;\n            \n            processedTickers.add(data.ticker);\n            results.push({ json: data });\n            continue;\n        }\n\n        const newDayTotal = existing.total_day_premium + premium;\n        const growthRatio = newDayTotal / (existing.first_signal_premium || 1);\n        \n        data.total_day_premium = newDayTotal;\n        data.strategy_count = existing.strategy_count;\n\n        if (growthRatio >= 2.0) {\n            data.internal_action = 'MAJOR_ACCUMULATION';\n            data.should_publish = true;\n            data.parent_message_id = existing.tg_id;\n            logicReason = `CRITICAL MASS: ${growthRatio.toFixed(1)}x Initial (across ${existing.strategy_count} strategies)`;\n        } else {\n            data.internal_action = 'STREAK_DB_ONLY';\n            data.should_publish = false;\n            logicReason = `Silent Accumulation (${(growthRatio * 100).toFixed(0)}% of 2x threshold)`;\n        }\n        \n        data.logic_reason = logicReason;\n        \n        processedTickers.add(data.ticker);\n        results.push({ json: data });\n    }\n}\n\nreturn results;"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -1424,
+        368
+      ],
+      "id": "469ec406-b6fc-4dcc-bf20-924eec5931e5",
+      "name": "Classify Each Ticker: NEW / SHIFT / ACCUM / DB-ONLY (Set Publish Flag)"
+    },
+    {
+      "parameters": {
+        "jsCode": "return items.filter(item => item.json.should_publish === true);"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -1200,
+        272
+      ],
+      "id": "4da4d00a-49b9-45aa-94d6-e2cc681eb685",
+      "name": "Keep Only Publishable Signals (should_publish=true)"
+    },
+    {
+      "parameters": {
+        "jsCode": "const perplexityItems = items;\nconst tradeItems = $('Keep Only Publishable Signals (should_publish=true)').all();\n\nreturn perplexityItems.map((item, index) => {\n    let newsData = { \n        news_found: false, \n        headline: \"No data from search\", \n        hours_ago: 999 \n    };\n\n    try {\n        const choices = item.json.choices;\n        let rawContent = \"\";\n\n        if (choices && choices[0] && choices[0].message) {\n             rawContent = choices[0].message.content;\n        } else if (item.json.content) {\n             rawContent = item.json.content;\n        }\n\n        if (typeof rawContent === 'string') {\n            let clean = rawContent.replace(/```json|```/g, '').trim();\n            const start = clean.indexOf('{');\n            const end = clean.lastIndexOf('}');\n            \n            if (start !== -1 && end !== -1) {\n                clean = clean.substring(start, end + 1);\n                newsData = JSON.parse(clean);\n            }\n        }\n    } catch (error) {\n    }\n\n    let tradeData = {};\n    if (tradeItems[index]) {\n        tradeData = tradeItems[index].json;\n    }\n\n    return {\n        json: {\n            ...tradeData,      \n            ...newsData        \n        }\n    };\n});"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -752,
+        272
+      ],
+      "id": "2c7c2d5b-f337-4d5b-8efb-1d6496ab573a",
+      "name": "Parse Perplexity JSON + Merge Into Trade Item"
+    },
+    {
+      "parameters": {
+        "modelId": {
+          "__rl": true,
+          "value": "claude-sonnet-4-5-20250929",
+          "mode": "list",
+          "cachedResultName": "claude-sonnet-4-5-20250929"
+        },
+        "messages": {
+          "values": [
+            {
+              "content": "=ROLE:\nYou are generating RAW observation notes for a public Telegram log.\n\nGOAL:\nCreate cognitive tension by showing capital behavior WITHOUT explanation.\n\nWRITE TELEGRAM BODY (MAX 160 characters):\n- Write ONLY raw observation.\n- Exactly 2 short sentences max.\n- Sentence 1: what was observed (structure/size/shift).\n- Sentence 2: what is NOT visible (no fresh public catalyst).\n\nSTYLE:\nCold. Observational. Institutional.\n\nINPUT DATA:\nTicker: {{ $json.ticker }}\nAction: {{ $json.internal_action }}\nAggregated Premium: {{ $json.premium_numeric }}\nNews Found: {{ $json.news_found }}\nHours Since News: {{ $json.hours_ago }}\n\nOUTPUT FORMAT (JSON ONLY):\n{\n  \"status\": \"PRISTINE\" | \"ACCUMULATION\" | \"UPDATE\" | \"NEWS\",\n  \"telegram_body\": \"Text here\"\n}"
+            },
+            {
+              "content": "{",
+              "role": "assistant"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "type": "@n8n/n8n-nodes-langchain.anthropic",
+      "typeVersion": 1,
+      "position": [
+        -528,
+        272
+      ],
+      "id": "c69a2fff-52d1-40c3-a443-b61028341cf3",
+      "name": "Generate Telegram Micro-Copy (2 Sentences, JSON Output)"
+    },
+    {
+      "parameters": {
+        "jsCode": "const originalItems = $('Parse Perplexity JSON + Merge Into Trade Item').all();\nconst escapeHTML = (str) => {\n  if (!str) return \"\";\n  return String(str).replace(/[&<>\"]/g, (ch) => ({\n    \"&\": \"&amp;\",\n    \"<\": \"&lt;\",\n    \">\": \"&gt;\",\n    \"\\\"\": \"&quot;\",\n  }[ch]));\n};\n\nconst formatPremium = (val) => {\n  const n = Number(val || 0);\n  if (!Number.isFinite(n) || n <= 0) return \"0\";\n  if (n >= 1_000_000) return (n / 1_000_000).toFixed(2) + \"M\";\n  return (n / 1_000).toFixed(0) + \"k\";\n};\n\nconst safeUpper = (s) => (s ? String(s).toUpperCase() : \"\");\n\nreturn items\n  .map((item, index) => {\n    const originalData = originalItems[index]?.json || {};\n    let aiResponseString = \"\";\n    const d = item.json || {};\n\n    if (Array.isArray(d.content) && d.content[0]?.text) {\n      aiResponseString = d.content[0].text;\n    } else if (typeof d.content === \"string\") {\n      aiResponseString = d.content;\n    } else if (d.message?.content) {\n      aiResponseString = d.message.content;\n    } else if (typeof d.text === \"string\") {\n      aiResponseString = d.text;\n    }\n\n    let ai = { status: \"ERROR\", telegram_body: \"\" };\n    try {\n      if (!aiResponseString) throw new Error(\"Empty AI response\");\n      let clean = aiResponseString.trim();\n      clean = clean.replace(/```json|```/g, \"\").trim();\n      const start = clean.indexOf(\"{\");\n      const end = clean.lastIndexOf(\"}\");\n      if (start !== -1 && end !== -1 && end > start) {\n        clean = clean.slice(start, end + 1);\n      }\n      if (!clean.startsWith(\"{\")) clean = \"{\" + clean;\n      ai = JSON.parse(clean);\n    } catch (e) {\n      ai = { status: \"ERROR\", telegram_body: \"\" };\n    }\n\n    const status = safeUpper(ai.status);\n    const telegramBodyRaw = ai.telegram_body ? String(ai.telegram_body) : \"\";\n    const telegramBody = escapeHTML(telegramBodyRaw).trim();\n\n    const hardClip = (s, max = 180) => {\n      const t = (s || \"\").replace(/\\s+/g, \" \").trim();\n      if (t.length <= max) return t;\n      const cut = t.slice(0, max);\n      const lastSpace = cut.lastIndexOf(\" \");\n      return (lastSpace > 80 ? cut.slice(0, lastSpace) : cut).trim();\n    };\n    const telegramBodyClipped = hardClip(telegramBody, 180);\n\n    if ([\"NEWS\", \"NOISE\", \"ERROR\"].includes(status) || !telegramBodyClipped) {\n      return { json: { abort: true } };\n    }\n\n    const action = originalData.internal_action || \"UNKNOWN\";\n    const ticker = originalData.ticker || \"UNKNOWN\";\n    const premium = formatPremium(originalData.premium_numeric);\n    const strike = originalData.strike ?? \"\";\n    const expiry = originalData.expiry ?? \"\";\n    const type = safeUpper(originalData.type) || \"OPTION\";\n    const parentMsgId = originalData.parent_message_id;\n    const contextMissing = `<i>Context not available in the live feed.</i>`;\n\n    let title = \"\";\n    let body = \"\";\n\n    if (action === \"CREATE\") {\n      title = `💀 <b>INSTITUTIONAL DETECTED: ${escapeHTML(ticker)}</b>`;\n      body =\n        `<b>Structure:</b> ${escapeHTML(type)} | $${escapeHTML(premium)}\\n` +\n        `<b>Target:</b> ${escapeHTML(String(strike))} | ${escapeHTML(String(expiry))}\\n\\n` +\n        `<i>${telegramBodyClipped}</i>\\n\\n` +\n        `${contextMissing}`;\n    } else if (action === \"MAJOR_ACCUMULATION\") {\n      title = `⚠️ <b>ACCUMULATION: ${escapeHTML(ticker)}</b>`;\n      body =\n        `<b>Size expanded materially</b>\\n` +\n        `New flow observed: +$${escapeHTML(premium)}\\n\\n` +\n        `<i>${telegramBodyClipped}</i>\\n\\n` +\n        `${contextMissing}`;\n    } else if (action === \"UPDATE_STRATEGY\") {\n        title = `🔄 <b>STRATEGY SHIFT: ${escapeHTML(ticker)}</b>`;\n        body =\n          `New option structures observed.\\n` +\n          `$${escapeHTML(premium)} deployed.\\n` +\n          `No fresh public catalyst.\\n\\n` +\n          `${contextMissing}`;\n    } else {\n      title = `👁️ <b>CAPITAL BEHAVIOR: ${escapeHTML(ticker)}</b>`;\n      body =\n        `Notable options activity observed.\\n` +\n        `Size: $${escapeHTML(premium)}\\n\\n` +\n        `<i>${telegramBodyClipped}</i>\\n\\n` +\n        `${contextMissing}`;\n    }\n\n    return {\n      json: {\n        formattedMessage: `${title}\\n\\n${body}`,\n        parent_message_id: parentMsgId,\n        status,\n        ticker,\n        abort: false,\n      },\n    };\n  })\n  .filter((i) => !i.json.abort);"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -176,
+        272
+      ],
+      "id": "e818bf99-94e6-40a0-a5eb-84ad43c43f61",
+      "name": "Validate LLM Output + Build Telegram HTML Message"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "string": [
+            {
+              "value1": "={{ $json.formattedMessage }}",
+              "operation": "isNotEmpty"
+            }
+          ]
+        }
+      },
+      "type": "n8n-nodes-base.filter",
+      "typeVersion": 1,
+      "position": [
+        48,
+        272
+      ],
+      "id": "e012c645-dee9-40b3-aff4-982ab6236836",
+      "name": "Guardrail: Block Empty Telegram Payload"
+    },
+    {
+      "parameters": {
+        "chatId": "YOUR_TELEGRAM_CHAT_ID",
+        "text": "={{ $json.formattedMessage }}",
+        "additionalFields": {
+          "appendAttribution": false,
+          "parse_mode": "HTML",
+          "reply_to_message_id": "="
+        }
+      },
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [
+        272,
+        272
+      ],
+      "id": "ca89b889-fb07-4885-b757-a2d933f40fb3",
+      "name": "Telegram: Send Signal Message (HTML)",
+      "webhookId": "8ab5591c-10c0-42aa-9673-f3b7a7732518",
+      "credentials": {
+        "telegramApi": {
+          "id": "q89z9q3tyR4jgAQP",
+          "name": "Gold"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "UPDATE public.signals_history\nSET \n  status = '{{ $('Validate LLM Output + Build Telegram HTML Message').item.json.status }}',\n  telegram_message_id = '{{ $json.result.message_id }}'\nWHERE \n  ticker = '{{ $('Validate LLM Output + Build Telegram HTML Message').item.json.ticker }}' \n  AND signal_date = CURRENT_DATE;",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "position": [
+        496,
+        272
+      ],
+      "id": "52547c90-625d-4e5c-a33f-9f255a4350a6",
+      "name": "Update DB With Final Status + Telegram Message ID",
+      "alwaysOutputData": true
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO public.signals_history (ticker, strategy_tier, status, intent, entry_price_stock, entry_price_option, call_premium, put_premium, campaign_hash, signal_date, result_status, prediction_reason)\nVALUES (\n    '{{ $json.ticker }}',\n    '{{ $json.logic_reason }}',\n    'PENDING_AUDIT',\n    '{{ $json.alert_rule }}',\n    CAST({{ $json.underlying_price || 0 }} AS numeric),\n    CAST({{ $json.price || 0 }} AS numeric),\n    CAST({{ $json.type === 'call' ? $json.premium_numeric : 0 }} AS numeric),\n    CAST({{ $json.type === 'put' ? $json.premium_numeric : 0 }} AS numeric),\n    '{{ $json.campaign_hash }}',\n    CURRENT_DATE,\n    'PENDING',\n    'Waiting for AI Verdict'\n)\nON CONFLICT (ticker, signal_date, campaign_hash) \nDO UPDATE SET \n    call_premium = GREATEST(public.signals_history.call_premium, EXCLUDED.call_premium),\n    put_premium = GREATEST(public.signals_history.put_premium, EXCLUDED.put_premium),\n    timestamp = CURRENT_TIMESTAMP;",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "position": [
+        -1200,
+        464
+      ],
+      "id": "52fb0489-e425-4380-a278-9661681e0710",
+      "name": "Upsert Signal Row (Always) + Add Premium Totals"
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT DISTINCT ON (ticker)\n    ticker, \n    status, \n    campaign_hash, \n    telegram_message_id, \n    entry_price_option as entry_premium,\n    call_premium, \n    put_premium,\n    SUM(call_premium + put_premium) OVER (PARTITION BY ticker) as total_day_premium,\n    COUNT(*) OVER (PARTITION BY ticker) as strategy_count,\n    FIRST_VALUE(call_premium + put_premium) OVER (\n        PARTITION BY ticker ORDER BY timestamp ASC\n    ) as first_signal_premium\nFROM public.signals_history \nWHERE signal_date = CURRENT_DATE \n  AND ticker IN ({{ $json.tickersSql }})\nORDER BY ticker, timestamp DESC;",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "position": [
+        -1648,
+        368
+      ],
+      "id": "9392fb47-d8d0-4d4a-b0b4-877e42d90044",
+      "name": "Load Todays Signals From DB (By Ticker)",
+      "alwaysOutputData": true
+    },
+    {
+      "parameters": {
+        "model": "sonar-reasoning-pro",
+        "messages": {
+          "message": [
+            {
+              "content": "You are a NEWS AGGREGATOR. Your job is ONLY to find if there is MATERIAL news in the last 24h.\n\nInstructions:\n1. Search for news for the Ticker.\n2. Look for: Earnings, Guidance, M&A, FDA, Lawsuits.\n3. Ignore \"Top Movers\" or \"Market Wrap\" articles unless they contain specific catalysts.\n\nOutput JSON ONLY:\n{\n  \"news_found\": true/false,\n  \"headline\": \"Short summary of the specific news event or 'None'\",\n  \"hours_ago\": number (estimated hours since news, 72 if none)\n}",
+              "role": "system"
+            },
+            {
+              "content": "=Ticker: {{ $json.ticker }}\nDate: {{ $now.toISODate() }}\n\nSearch and report. JSON only."
+            }
+          ]
+        },
+        "options": {
+          "temperature": 0.1
+        },
+        "requestOptions": {}
+      },
+      "type": "n8n-nodes-base.perplexity",
+      "typeVersion": 1,
+      "position": [
+        -976,
+        272
+      ],
+      "id": "673783b8-0b28-421f-823f-cdf44b536b1c",
+      "name": "News Check (Last 24h Catalyst Scan)"
+    }
+  ],
+  "pinData": {},
+  "connections": {
+    "Schedule: US Session Sweep Scan (Every 5m)": {
+      "main": [
+        [
+          {
+            "node": "Init Runtime Vars (API Key + Today)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Init Runtime Vars (API Key + Today)": {
+      "main": [
+        [
+          {
+            "node": "Pull UW Flow Alerts (Sweeps, High-Premium Filters)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Pull UW Flow Alerts (Sweeps, High-Premium Filters)": {
+      "main": [
+        [
+          {
+            "node": "Extract & Deduplicate Tickers (Build SQL IN List)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Extract & Deduplicate Tickers (Build SQL IN List)": {
+      "main": [
+        [
+          {
+            "node": "Load Todays Signals From DB (By Ticker)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Classify Each Ticker: NEW / SHIFT / ACCUM / DB-ONLY (Set Publish Flag)": {
+      "main": [
+        [
+          {
+            "node": "Keep Only Publishable Signals (should_publish=true)",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Upsert Signal Row (Always) + Add Premium Totals",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Keep Only Publishable Signals (should_publish=true)": {
+      "main": [
+        [
+          {
+            "node": "News Check (Last 24h Catalyst Scan)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Parse Perplexity JSON + Merge Into Trade Item": {
+      "main": [
+        [
+          {
+            "node": "Generate Telegram Micro-Copy (2 Sentences, JSON Output)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Generate Telegram Micro-Copy (2 Sentences, JSON Output)": {
+      "main": [
+        [
+          {
+            "node": "Validate LLM Output + Build Telegram HTML Message",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Validate LLM Output + Build Telegram HTML Message": {
+      "main": [
+        [
+          {
+            "node": "Guardrail: Block Empty Telegram Payload",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Guardrail: Block Empty Telegram Payload": {
+      "main": [
+        [
+          {
+            "node": "Telegram: Send Signal Message (HTML)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Telegram: Send Signal Message (HTML)": {
+      "main": [
+        [
+          {
+            "node": "Update DB With Final Status + Telegram Message ID",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "News Check (Last 24h Catalyst Scan)": {
+      "main": [
+        [
+          {
+            "node": "Parse Perplexity JSON + Merge Into Trade Item",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Load Todays Signals From DB (By Ticker)": {
+      "main": [
+        [
+          {
+            "node": "Classify Each Ticker: NEW / SHIFT / ACCUM / DB-ONLY (Set Publish Flag)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "binaryMode": "separate",
+    "availableInMCP": false
+  },
+  "versionId": "c3f81fed-c827-496e-8bda-b99c216c8656",
+  "meta": {
+    "templateCredsSetupCompleted": true,
+    "instanceId": "098d75db1509bb4eac384c0d711ab2b4e0545fef20c274c22756d74c7c038082"
+  },
+  "id": "XhrlVnzMg48lFGxA",
+  "tags": [
+    {
+      "updatedAt": "2026-02-08T22:30:46.956Z",
+      "createdAt": "2026-02-08T22:30:46.956Z",
+      "id": "ZmWFyQLeT3GCj4yQ",
+      "name": "validation"
+    }
+  ]
+}
